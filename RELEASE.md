@@ -1,7 +1,7 @@
-Goodnight Mix lets you plan a bedtime queue and play through the end of the song that crosses your minimum listening time.
+Goodnight Mix now opens Rockbox's normal **Now Playing** screen when you accept a mix. Your usual Rockbox theme and controls work there while the timer runs in the background.
 
-- Set 1–240 minutes and choose a genre, artist, album, playlist, year range, or all music.
-- Review the queue before accepting it, build another, or save it as an M3U8 playlist.
-- Choose Night, Amber, or Moonlight for the playback screen on color players.
+- Use **Player view** in the setup menu to choose **Rockbox Now Playing**, **Standard Rockbox list**, or **Radio style**.
+- Standard Rockbox list shows the countdown and gives you pause, resume, and stop controls. Radio style shows a tuner dial with Night, Amber, and Moonlight color schemes.
+- The timer checks that audio is advancing, excludes pauses, and lets the last song end naturally. Existing time, source, shuffle, and theme settings carry over from v1.0.0.
 
-The downloadable plugin targets iPod Video 5G and 5.5G on Rockbox 4.0. Copy it to `/.rockbox/rocks/apps/` and launch **Plugins → Applications → goodnight_mix**. The C source and build patch are in the repository.
+The downloadable plugin targets iPod Video 5G and 5.5G on Rockbox 4.0. Replace `/.rockbox/rocks/apps/goodnight_mix.rock` and launch **Plugins → Applications → goodnight_mix**. The ARM build and iPod Video simulator were verified. Physical-device testing is pending.

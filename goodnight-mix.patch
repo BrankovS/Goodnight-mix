@@ -24,7 +24,7 @@ diff --git a/apps/plugins/goodnight_mix.c b/apps/plugins/goodnight_mix.c
 new file mode 100644
 --- /dev/null
 +++ b/apps/plugins/goodnight_mix.c
-@@ -0,0 +1,1056 @@
+@@ -0,0 +1,1431 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +#include "plugin.h"
 +
@@ -39,8 +39,11 @@ new file mode 100644
 +enum source_kind { ANY_MUSIC, SOURCE_GENRE, SOURCE_PLAYLIST, SOURCE_ARTIST,
 +                   SOURCE_ALBUM, SOURCE_YEARS, SOURCE_COUNT };
 +enum appearance { NIGHT, AMBER, MOONLIGHT, THEME_COUNT };
++enum player_view { NOW_PLAYING, STANDARD_LIST, RADIO_STYLE, VIEW_COUNT };
 +static const char *const source_names[] = {"Any music", "Genre", "Playlist",
 +                                           "Artist", "Album", "Year range"};
++static const char *const view_names[] = {"Rockbox Now Playing", "Standard Rockbox list",
++                                         "Radio style"};
 +#ifdef HAVE_LCD_COLOR
 +static const char *const theme_names[] = {"Night", "Amber", "Moonlight"};
 +static const unsigned int player_colors[THEME_COUNT][3] = {
@@ -54,6 +57,7 @@ new file mode 100644
 +    int minutes;
 +    enum source_kind source;
 +    enum appearance theme;
++    enum player_view view;
 +    bool shuffle;
 +    uint16_t from, to;
 +    char value[TAGCACHE_BUFSZ];
@@ -135,6 +139,9 @@ new file mode 100644
 +    bool valid = rb->read(fd, header, sizeof(header)) == sizeof(header) &&
 +                 rb->read(fd, value, sizeof(value)) == sizeof(value) &&
 +                 rb->memchr(value, '\0', sizeof(value)) && !rb->memcmp(header, "GNM1", 4);
++    uint8_t view = NOW_PLAYING;
++    if (valid && rb->read(fd, &view, sizeof(view)) != sizeof(view))
++        view = NOW_PLAYING; /* v1.0 settings end after the source value */
 +    rb->close(fd);
 +    if (!valid)
 +        return;
@@ -153,6 +160,7 @@ new file mode 100644
 +    prefs.source = header[6];
 +    prefs.shuffle = header[7];
 +    prefs.theme = header[8];
++    prefs.view = view < VIEW_COUNT ? view : NOW_PLAYING;
 +    prefs.from = from;
 +    prefs.to = to;
 +    rb->strlcpy(prefs.value, value, sizeof(prefs.value));
@@ -165,12 +173,14 @@ new file mode 100644
 +    uint8_t header[] = {'G','N','M','1', prefs.minutes, prefs.minutes >> 8, prefs.source,
 +                        prefs.shuffle, prefs.theme, prefs.from, prefs.from >> 8,
 +                        prefs.to, prefs.to >> 8};
++    uint8_t view = prefs.view;
 +    int fd = rb->open(SETTINGS_FILE ".tmp", O_WRONLY | O_CREAT | O_TRUNC, 0666);
 +    bool ok = false;
 +    if (fd >= 0)
 +    {
 +        ok = rb->write(fd, header, sizeof(header)) == sizeof(header) &&
-+             rb->write(fd, prefs.value, sizeof(prefs.value)) == sizeof(prefs.value);
++             rb->write(fd, prefs.value, sizeof(prefs.value)) == sizeof(prefs.value) &&
++             rb->write(fd, &view, sizeof(view)) == sizeof(view);
 +        if (rb->close(fd) < 0)
 +            ok = false;
 +    }
@@ -199,7 +209,8 @@ new file mode 100644
 +        return;
 +    if (stop)
 +        rb->audio_stop();
-+    rb->global_settings->repeat_mode = saved_repeat;
++    if (rb->global_settings->repeat_mode == REPEAT_OFF)
++        rb->global_settings->repeat_mode = saved_repeat;
 +    repeat_override = false;
 +}
 +
@@ -690,7 +701,7 @@ new file mode 100644
 +    settings_dirty = true;
 +}
 +
-+enum setup_row { EDIT_TIME, EDIT_SOURCE, EDIT_SHUFFLE, BUILD_QUEUE,
++enum setup_row { EDIT_TIME, EDIT_SOURCE, EDIT_SHUFFLE, BUILD_QUEUE, EDIT_VIEW,
 +#ifdef HAVE_LCD_COLOR
 +                 EDIT_THEME,
 +#endif
@@ -722,9 +733,12 @@ new file mode 100644
 +        return line;
 +    case EDIT_SHUFFLE: return prefs.shuffle ? "Shuffle: On" : "Shuffle: Off";
 +    case BUILD_QUEUE: return "Build and preview queue";
++    case EDIT_VIEW:
++        rb->snprintf(line, size, "Player view: %s", view_names[prefs.view]);
++        return line;
 +#ifdef HAVE_LCD_COLOR
 +    case EDIT_THEME:
-+        rb->snprintf(line, size, "Player theme: %s", theme_names[prefs.theme]);
++        rb->snprintf(line, size, "Radio theme: %s", theme_names[prefs.theme]);
 +        return line;
 +#endif
 +    default: return "Exit";
@@ -767,6 +781,39 @@ new file mode 100644
 +    clock->running = heard;
 +}
 +
++struct media_clock {
++    uint32_t elapsed, previous_sample, previous_tick;
++    int position;
++    bool running;
++};
++
++static void observe_media_clock(struct media_clock *clock, uint32_t now, int position,
++                                uint32_t sample, bool heard)
++{
++    if (heard && clock->running && position == clock->position &&
++        sample == clock->previous_sample)
++        return;
++    if (heard && clock->running && position == clock->position &&
++        sample > clock->previous_sample)
++    {
++        uint32_t step = sample - clock->previous_sample;
++        uint64_t interval = (uint64_t)(now - clock->previous_tick) * 1000 / HZ;
++        /* PCM position can update in chunks. Ignore seek jumps, and don't
++           let a stalled audio stream spend the timer. */
++        if (step <= interval + 500)
++            clock->elapsed += step;
++    }
++    clock->position = position;
++    clock->running = heard;
++    clock->previous_sample = sample;
++    clock->previous_tick = now;
++}
++
++static uint32_t heard_ms(const struct listening_clock *clock, const struct media_clock *media)
++{
++    return MIN((uint64_t)clock->elapsed * 1000 / HZ, media->elapsed);
++}
++
 +static bool start_track(unsigned int index)
 +{
 +    if (!read_path(queue[index].entry) || !rb->file_exists(filename))
@@ -787,8 +834,7 @@ new file mode 100644
 +        return false;
 +    }
 +
-+    /* A one-track native playlist is the end-of-song boundary. Nothing is
-+       buffered from the following song until the scheduler chooses to start it. */
++    /* No following track is eligible until the timer decides it is needed. */
 +    if (!repeat_override)
 +    {
 +        saved_repeat = rb->global_settings->repeat_mode;
@@ -801,7 +847,291 @@ new file mode 100644
 +    return true;
 +}
 +
-+static void draw_player(const struct listening_clock *clock, unsigned int target, unsigned int index,
++/* Stock Now Playing leaves when audio stops. Give Rockbox one buffered
++   successor on non-final songs so normal track changes keep the WPS open. */
++#define RESIDENT_EXIT MAKE_SYS_EVENT(SYS_EVENT_CLS_PRIVATE, 0x47)
++static uintptr_t resident_stack[8192 / sizeof(uintptr_t)];
++static struct event_queue resident_events;
++static unsigned int resident_thread;
++static struct {
++    struct listening_clock clock;
++    struct media_clock media;
++    unsigned int target, next, prefetched, amount, failures;
++    long start_deadline, restart_at;
++    volatile bool active, restarting;
++    bool seen, trimmed;
++    char playlist[MAX_PATH];
++    char kept_track[MAX_PATH];
++} resident;
++
++static bool resident_owns_playlist(const struct mp3entry *track)
++{
++    if (rb->strcmp(resident.playlist, rb->playlist_get_current()->filename) ||
++        rb->playlist_amount() != (int)resident.amount)
++        return false;
++    return !resident.trimmed || !track || !rb->strcmp(resident.kept_track, track->path);
++}
++
++static void end_resident_mix(bool stop)
++{
++    if (!resident.active)
++        return;
++    const struct mp3entry *track = rb->audio_current_track();
++    release_player(stop && resident_owns_playlist(track));
++    close_catalog();
++    resident.active = false;
++}
++
++static unsigned int take_next_slot(void)
++{
++    unsigned int slot = resident.next;
++    resident.next = (slot + 1) % planned_count;
++    return slot;
++}
++
++static bool start_resident_track(void)
++{
++    while (resident.failures < planned_count)
++    {
++        if (start_track(take_next_slot()))
++        {
++            rb->strlcpy(resident.playlist, rb->playlist_get_current()->filename,
++                        sizeof(resident.playlist));
++            resident.amount = 1;
++            resident.trimmed = resident.seen = resident.clock.running = false;
++            resident.media.running = false;
++            resident.restarting = false;
++            resident.start_deadline = *rb->current_tick + 8 * HZ;
++            return true;
++        }
++        ++resident.failures;
++    }
++    return false;
++}
++
++static void prefetch_resident_track(void)
++{
++    for (unsigned int attempt = 0; attempt < planned_count; ++attempt)
++    {
++        unsigned int slot = take_next_slot();
++        if (!read_path(queue[slot].entry) || !rb->file_exists(filename))
++            continue;
++        if (rb->playlist_insert_track(NULL, filename, PLAYLIST_INSERT_LAST, false, true) < 0)
++        {
++            resident.next = slot;
++            break;
++        }
++        resident.prefetched = slot;
++        ++resident.amount;
++        rb->audio_flush_and_reload_tracks();
++        break;
++    }
++}
++
++static void poll_resident_mix(void)
++{
++    long now = *rb->current_tick;
++    int status = rb->audio_status();
++    bool paused = status & AUDIO_STATUS_PAUSE;
++    const struct mp3entry *track = status & AUDIO_STATUS_PLAY ? rb->audio_current_track() : NULL;
++    uint32_t sample = track ? track->elapsed : 0;
++    int position = track ? rb->playlist_get_display_index() : 0;
++    bool heard = sample && !paused;
++    observe_clock(&resident.clock, (uint32_t)now, heard);
++    observe_media_clock(&resident.media, (uint32_t)now, position, sample, heard);
++    uint32_t elapsed = heard_ms(&resident.clock, &resident.media);
++    if (!track && !(status & AUDIO_STATUS_PLAY))
++    {
++        if (!resident.seen && TIME_BEFORE(now, resident.start_deadline))
++            return;
++        /* Rockbox clears the resume position on natural end of playlist.
++           An explicit Stop saves it, even with an automatic transition pending. */
++        if (rb->global_status->resume_index >= 0 ||
++            rb->strcmp(resident.playlist, rb->playlist_get_current()->filename) ||
++            elapsed >= resident.target)
++        {
++            end_resident_mix(false);
++            return;
++        }
++        /* Stock WPS issues its own Stop when closing after it sees EOF.
++           Let it finish leaving before starting a replacement playlist. */
++        if (!resident.restarting)
++        {
++            resident.restarting = true;
++            resident.restart_at = now + HZ;
++            if (!resident.seen)
++                ++resident.failures;
++        }
++        else if (!TIME_BEFORE(now, resident.restart_at) && !start_resident_track())
++            end_resident_mix(false);
++        return;
++    }
++    if (!resident_owns_playlist(track) || rb->global_settings->repeat_mode != REPEAT_OFF)
++    {
++        end_resident_mix(false);
++        return;
++    }
++    if (!sample)
++    {
++        if (!resident.seen && !paused && TIME_AFTER(now, resident.start_deadline))
++            end_resident_mix(true);
++        return;
++    }
++    resident.seen = true;
++    resident.failures = 0;
++    if (resident.trimmed || paused || !track->length)
++        return;
++
++    uint32_t left = track->length - MIN(sample, track->length);
++    uint32_t required = resident.target - MIN(elapsed, resident.target);
++    if (position == (int)resident.amount)
++    {
++        /* Buffer early enough for disk spin-up. A tight timer boundary is
++           handled at natural EOF instead of risking an extra audible song. */
++        if (left <= 12000 && left > 500 && required > left + 1000)
++            prefetch_resident_track();
++    }
++    else if (position > 0 && required <= left)
++    {
++        /* A rewind can turn an earlier song into the final song. Keep that
++           song playing and discard any prepared successor. */
++        rb->strlcpy(resident.kept_track, track->path, sizeof(resident.kept_track));
++        if (rb->playlist_remove_all_tracks(NULL) == 0)
++        {
++            resident.next = resident.prefetched;
++            resident.amount = 1;
++            resident.trimmed = true;
++            rb->strlcpy(resident.playlist, rb->playlist_get_current()->filename,
++                        sizeof(resident.playlist));
++            rb->audio_flush_and_reload_tracks();
++        }
++    }
++}
++
++static void resident_loop(void)
++{
++    struct queue_event event;
++    for (;;)
++    {
++        rb->queue_wait_w_tmo(&resident_events, &event, resident.active ? MAX(1, HZ / 20) : TIMEOUT_BLOCK);
++        switch (event.id)
++        {
++        case RESIDENT_EXIT:
++            end_resident_mix(true);
++            return;
++        case SYS_USB_CONNECTED:
++            end_resident_mix(false);
++#ifdef HAVE_USBSTACK
++            rb->usb_acknowledge(SYS_USB_CONNECTED_ACK);
++#endif
++            break;
++        case SYS_POWEROFF:
++        case SYS_REBOOT:
++            end_resident_mix(false);
++            break;
++        case SYS_TIMEOUT:
++            if (resident.active)
++                poll_resident_mix();
++            break;
++        }
++    }
++}
++
++static int exit_resident(bool reenter)
++{
++    /* When Files opened the plugin, stock WPS can return through Rockbox's
++       plugin launcher at EOF. That visit must not kill a pending continuation. */
++    if (reenter && resident.active &&
++        (resident.restarting ||
++         (!rb->audio_status() && rb->global_status->resume_index < 0)))
++        return PLUGIN_TSR_CONTINUE;
++    rb->queue_post(&resident_events, RESIDENT_EXIT, 0);
++    rb->thread_wait(resident_thread);
++    rb->queue_delete(&resident_events);
++    return reenter ? PLUGIN_TSR_SUSPEND : PLUGIN_TSR_TERMINATE;
++}
++
++static bool open_now_playing(void)
++{
++    resident.target = prefs.minutes * 60000u;
++    if (!start_resident_track())
++    {
++        release_player(true);
++        return false;
++    }
++    resident.active = true;
++    rb->queue_init(&resident_events, true);
++    resident_thread = rb->create_thread(resident_loop, resident_stack, sizeof(resident_stack),
++                                        0, "Goodnight Mix" IF_PRIO(, PRIORITY_BACKGROUND)
++                                        IF_COP(, CPU));
++    if (!resident_thread)
++    {
++        rb->queue_delete(&resident_events);
++        resident.active = false;
++        release_player(true);
++        return false;
++    }
++    rb->plugin_tsr(exit_resident);
++    return true;
++}
++
++static void player_status(char *out, size_t size, uint32_t elapsed,
++                          unsigned int target, bool paused)
++{
++    if (paused)
++        rb->strlcpy(out, "Paused", size);
++    else if (elapsed >= target)
++        rb->strlcpy(out, "Finishing this song", size);
++    else
++    {
++        char remaining[20];
++        uint32_t ms = target - elapsed + 999;
++        format_duration(remaining, sizeof(remaining), ms);
++        rb->snprintf(out, size, "Minimum left %s", remaining);
++    }
++}
++
++struct standard_player {
++    struct gui_synclist list;
++    char status[44], title[80], artist[80];
++    bool paused;
++};
++
++static const char *standard_player_row(int row, void *data, char *line, size_t size)
++{
++    const struct standard_player *player = data;
++    switch (row)
++    {
++    case 0: return player->paused ? "Resume" : "Pause";
++    case 1: return "Stop mix";
++    case 2: return player->status;
++    case 3: return player->title;
++    default:
++        rb->strlcpy(line, player->artist, size);
++        return line;
++    }
++}
++
++static void draw_standard_player(struct standard_player *player,
++                                 uint32_t elapsed, unsigned int target,
++                                 unsigned int index, const struct mp3entry *track, bool paused)
++{
++    player->paused = paused;
++    player_status(player->status, sizeof(player->status), elapsed, target, paused);
++    rb->strlcpy(player->title, track && track->title && *track->title ? track->title : queue[index].name,
++                sizeof(player->title));
++    rb->strlcpy(player->artist, track && track->artist ? track->artist : "", sizeof(player->artist));
++    int rows = player->artist[0] ? 5 : 4;
++    if (rows != rb->gui_synclist_get_nb_items(&player->list))
++    {
++        rb->gui_synclist_set_nb_items(&player->list, rows);
++        if (rb->gui_synclist_get_sel_pos(&player->list) >= rows)
++            rb->gui_synclist_select_item(&player->list, rows - 1);
++    }
++    rb->gui_synclist_draw(&player->list);
++}
++
++static void draw_player(uint32_t elapsed, unsigned int target, unsigned int index,
 +                        const struct mp3entry *track, bool paused)
 +{
 +    struct screen *display = rb->screens[SCREEN_MAIN];
@@ -832,6 +1162,8 @@ new file mode 100644
 +    rb->lcd_set_foreground(colors[2]);
 +#endif
 +    rb->lcd_putsxy(margin, y, "Goodnight Mix");
++    if (roomy)
++        rb->lcd_hline(margin, view.width - margin - 1, y + line + 2);
 +    y += roomy ? step * 2 : step;
 +#ifdef HAVE_LCD_COLOR
 +    rb->lcd_set_foreground(colors[1]);
@@ -842,17 +1174,8 @@ new file mode 100644
 +    if (roomy && track && track->artist && *track->artist)
 +        rb->lcd_putsxy(margin, y + step, track->artist);
 +
-+    char remaining[20], status[44];
-+    if (paused)
-+        rb->strlcpy(status, "Paused", sizeof(status));
-+    else if (clock->elapsed >= target)
-+        rb->strlcpy(status, "Finishing this song", sizeof(status));
-+    else
-+    {
-+        uint64_t ms = ((uint64_t)(target - clock->elapsed) + HZ - 1) / HZ * 1000;
-+        format_duration(remaining, sizeof(remaining), ms);
-+        rb->snprintf(status, sizeof(status), "Minimum left %s", remaining);
-+    }
++    char status[44];
++    player_status(status, sizeof(status), elapsed, target, paused);
 +    int status_y = roomy ? view.height * 2 / 3 : y + step;
 +    if (status_y + line <= view.height)
 +        rb->lcd_putsxy(margin, status_y, status);
@@ -862,19 +1185,22 @@ new file mode 100644
 +#ifdef HAVE_LCD_COLOR
 +        rb->lcd_set_foreground(colors[2]);
 +#endif
-+        rb->lcd_drawrect(margin, bar_y, width, 5);
-+        rb->lcd_fillrect(margin + 1, bar_y + 1,
-+                         (uint64_t)(width - 2) * MIN(clock->elapsed, target) / target, 3);
++        int needle = margin + (uint64_t)(width - 1) * MIN(elapsed, target) / target;
++        rb->lcd_hline(margin, margin + width - 1, bar_y + 4);
++        for (int tick = 0; tick <= 12; ++tick)
++        {
++            int x = margin + (width - 1) * tick / 12;
++            rb->lcd_vline(x, bar_y + (tick % 3 ? 2 : 0), bar_y + 4);
++        }
++        rb->lcd_fillrect(MAX(margin, needle - 1), bar_y - 3, 3, 10);
 +        rb->lcd_putsxy(margin, view.height - line - 5, "Select: pause   Back: stop");
 +    }
 +    rb->lcd_update();
 +    rb->lcd_set_viewport(previous);
 +}
 +
-+static bool stop_requested(int action, bool paused)
++static bool stop_requested(bool paused)
 +{
-+    if (action != ACTION_WPS_MENU && action != ACTION_STD_CANCEL && action != ACTION_WPS_STOP)
-+        return false;
 +    if (!paused)
 +        rb->audio_pause();
 +    const char *const options[] = {"Keep playing", "Stop mix"};
@@ -884,18 +1210,35 @@ new file mode 100644
 +    return stop;
 +}
 +
-+static void play_mix(void)
++static bool play_mix(void)
 +{
 +    if (rb->get_sleep_timer() > 0)
 +    {
 +        rb->splash(2 * HZ, "Turn off Rockbox's sleep timer first");
-+        return;
++        return false;
 +    }
 +    if (!rb->warn_on_pl_erase())
-+        return;
++        return false;
++    if (!save_settings())
++        rb->splash(HZ, "Could not save Goodnight Mix settings");
++    if (prefs.view == NOW_PLAYING)
++    {
++        if (open_now_playing())
++            return true;
++        rb->splash(2 * HZ, "Could not start Goodnight Mix");
++        return false;
++    }
 +
-+    const unsigned int target = prefs.minutes * 60u * HZ;
++    const unsigned int target = prefs.minutes * 60000u;
++    bool standard = prefs.view == STANDARD_LIST;
++    struct standard_player player = {0};
++    if (standard)
++    {
++        rb->gui_synclist_init(&player.list, standard_player_row, &player, false, 1, NULL);
++        rb->gui_synclist_set_title(&player.list, "Goodnight Mix", Icon_NOICON);
++    }
 +    struct listening_clock clock = {0};
++    struct media_clock media = {0};
 +    unsigned int index = 0, failures = 0;
 +    bool finished = false, interrupted = false;
 +    long redraw = *rb->current_tick;
@@ -920,6 +1263,7 @@ new file mode 100644
 +                track = NULL;
 +            bool heard = track && track->elapsed && !paused;
 +            observe_clock(&clock, (uint32_t)now, heard);
++            observe_media_clock(&media, (uint32_t)now, index, track ? track->elapsed : 0, heard);
 +            seen |= heard;
 +
 +            if (!(status & AUDIO_STATUS_PLAY) && !paused && (seen || TIME_AFTER(now, start_deadline)))
@@ -931,28 +1275,38 @@ new file mode 100644
 +            }
 +            if (!TIME_BEFORE(now, redraw))
 +            {
-+                draw_player(&clock, target, index, track, paused);
-+                redraw = now + REFRESH_TICKS;
++                if (standard)
++                    draw_standard_player(&player, heard_ms(&clock, &media), target, index, track, paused);
++                else
++                    draw_player(heard_ms(&clock, &media), target, index, track, paused);
++                redraw = now + (standard ? HZ / 2 : REFRESH_TICKS);
 +            }
-+            int action = rb->get_action(CONTEXT_WPS, MAX(1, HZ / 20));
++            int action = rb->get_action(standard ? CONTEXT_LIST : CONTEXT_WPS, MAX(1, HZ / 20));
 +            if (IS_SYSEVENT(action))
 +            {
 +                system_event(action);
 +                if (usb || quitting)
 +                    break;
 +            }
-+            else if (action == ACTION_WPS_PLAY || action == ACTION_WPS_BROWSE || action == ACTION_STD_OK)
++            else if (standard && rb->gui_synclist_do_button(&player.list, &action))
++                continue;
++            else if ((!standard && (action == ACTION_WPS_PLAY || action == ACTION_WPS_BROWSE)) ||
++                     (action == ACTION_STD_OK && (!standard || rb->gui_synclist_get_sel_pos(&player.list) == 0)))
 +            {
 +                clock.running = false;
++                media.running = false;
 +                if (paused)
 +                    rb->audio_resume();
 +                else
 +                    rb->audio_pause();
 +            }
-+            else if (action == ACTION_WPS_MENU || action == ACTION_STD_CANCEL || action == ACTION_WPS_STOP)
++            else if (action == ACTION_WPS_MENU || action == ACTION_STD_CANCEL ||
++                     action == ACTION_WPS_STOP || action == ACTION_STD_MENU ||
++                     (standard && action == ACTION_STD_OK && rb->gui_synclist_get_sel_pos(&player.list) == 1))
 +            {
 +                clock.running = false;
-+                if (stop_requested(action, paused) || usb || quitting)
++                media.running = false;
++                if (stop_requested(paused) || usb || quitting)
 +                {
 +                    interrupted = true;
 +                    break;
@@ -960,9 +1314,10 @@ new file mode 100644
 +            }
 +        }
 +        clock.running = false;
++        media.running = false;
 +        if (interrupted || usb || quitting)
 +            break;
-+        if (clock.elapsed >= target)
++        if (heard_ms(&clock, &media) >= target)
 +        {
 +            finished = true;
 +            break;
@@ -976,9 +1331,10 @@ new file mode 100644
 +        rb->splash(HZ, "Finished the final song");
 +    else if (!interrupted && !usb && !quitting)
 +        rb->splash(2 * HZ, "Playback failed before the minimum");
++    return false;
 +}
 +
-+static void review_queue(void)
++static bool review_queue(void)
 +{
 +    int focus = FIRST_TRACK;
 +    while (!usb && !quitting)
@@ -997,10 +1353,13 @@ new file mode 100644
 +        {
 +            int choice = show_list(heading, FIRST_TRACK + planned_count, review_row_text, NULL, focus);
 +            if (choice < 0)
-+                return;
++                return false;
 +            focus = choice;
 +            if (choice == START_MIX)
-+                play_mix();
++            {
++                if (play_mix())
++                    return true;
++            }
 +            else if (choice == SAVE_MIX)
 +                save_playlist();
 +            else if (choice == REBUILD_MIX)
@@ -1010,6 +1369,7 @@ new file mode 100644
 +            }
 +        }
 +    }
++    return false;
 +}
 +
 +enum plugin_status plugin_start(const void *parameter)
@@ -1032,6 +1392,7 @@ new file mode 100644
 +        rb->viewportmanager_theme_enable(i, true, NULL);
 +
 +    int focus = EDIT_TIME;
++    bool now_playing = false;
 +    while (!usb && !quitting)
 +    {
 +        int choice = show_list("Goodnight Mix", SETUP_COUNT, setup_row_text, NULL, focus);
@@ -1058,13 +1419,26 @@ new file mode 100644
 +        }
 +        else if (choice == BUILD_QUEUE)
 +        {
-+            review_queue();
++            if (review_queue())
++            {
++                now_playing = true;
++                break;
++            }
 +            close_catalog();
++        }
++        else if (choice == EDIT_VIEW)
++        {
++            int view = choose_list("Player view", view_names, ARRAYLEN(view_names), prefs.view);
++            if (view >= 0)
++            {
++                prefs.view = view;
++                settings_dirty = true;
++            }
 +        }
 +#ifdef HAVE_LCD_COLOR
 +        else if (choice == EDIT_THEME)
 +        {
-+            int theme = choose_list("Player theme", theme_names, ARRAYLEN(theme_names), prefs.theme);
++            int theme = choose_list("Radio theme", theme_names, ARRAYLEN(theme_names), prefs.theme);
 +            if (theme >= 0)
 +            {
 +                prefs.theme = theme;
@@ -1074,10 +1448,11 @@ new file mode 100644
 +#endif
 +    }
 +
-+    cleanup(NULL);
++    if (!now_playing)
++        cleanup(NULL);
 +    if (!usb && !quitting && settings_dirty)
 +        rb->splash(HZ, "Could not save Goodnight Mix settings");
 +    FOR_NB_SCREENS(i)
 +        rb->viewportmanager_theme_undo(i, false);
-+    return usb ? PLUGIN_USB_CONNECTED : PLUGIN_OK;
++    return now_playing ? PLUGIN_GOTO_WPS : (usb ? PLUGIN_USB_CONNECTED : PLUGIN_OK);
 +}
