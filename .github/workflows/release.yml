@@ -1,0 +1,33 @@
+name: Publish Goodnight Mix
+
+on:
+  push:
+    branches: [main]
+    paths: ['v1.0.0.sha256']
+
+jobs:
+  publish:
+    if: github.repository == 'BrankovS/Goodnight-mix'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: goodnight-mix-release
+    steps:
+      - name: Fetch and verify the release commit
+        run: |
+          git clone --quiet "https://github.com/${GITHUB_REPOSITORY}.git" .
+          git checkout --quiet --detach "$GITHUB_SHA"
+          python3 tests/test-clock.py
+          sha256sum --check v1.0.0.sha256
+      - name: Publish the iPod Video plugin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view v1.0.0 >/dev/null 2>&1; then
+            echo 'Release v1.0.0 already exists.' >&2
+            exit 1
+          fi
+          gh release create v1.0.0 --target "$GITHUB_SHA" --draft \
+            --title "Goodnight Mix v1.0.0" --notes-file RELEASE.md goodnight_mix.rock
+          gh release edit v1.0.0 --draft=false --latest
